@@ -1,230 +1,273 @@
-#include <sys/socket.h>
-#include <netinet/in.h>
+/*
+ * Multi-threaded chatroom server.
+ *
+ * Originally written by Nikhil Tomar (nikhilroxtomar/Chatroom-in-C),
+ * licensed under the Apache License 2.0.
+ * Modified in this fork: line-based protocol, server-side name prefixes,
+ * input validation, fixed buffer overflows and client-limit race, error
+ * handling. See README.md, "Changes in this fork".
+ */
+#define _POSIX_C_SOURCE 200809L
+
 #include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
-#include <errno.h>
 #include <string.h>
-#include <pthread.h>
-#include <sys/types.h>
-#include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include "chat.h"
 
 #define MAX_CLIENTS 100
-#define BUFFER_SZ 2048
+#define SEND_TIMEOUT_SEC 5
 
-static _Atomic unsigned int cli_count = 0;
-static int uid = 10;
-
-/* Client structure */
-typedef struct{
+typedef struct {
 	struct sockaddr_in address;
 	int sockfd;
 	int uid;
-	char name[32];
+	char name[NAME_MAX_LEN + 1];
+	int joined; /* name accepted, receives broadcasts */
 } client_t;
 
-client_t *clients[MAX_CLIENTS];
+static client_t *clients[MAX_CLIENTS];
+static pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int next_uid = 1;
 
-pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-void str_overwrite_stdout() {
-    printf("\r%s", "> ");
-    fflush(stdout);
+static void format_addr(const struct sockaddr_in *addr, char *out, size_t outlen)
+{
+	char ip[INET_ADDRSTRLEN] = "?";
+	inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
+	snprintf(out, outlen, "%s:%u", ip, (unsigned)ntohs(addr->sin_port));
 }
 
-void str_trim_lf (char* arr, int length) {
-  int i;
-  for (i = 0; i < length; i++) { // trim \n
-    if (arr[i] == '\n') {
-      arr[i] = '\0';
-      break;
-    }
-  }
-}
-
-void print_client_addr(struct sockaddr_in addr){
-    printf("%d.%d.%d.%d",
-        addr.sin_addr.s_addr & 0xff,
-        (addr.sin_addr.s_addr & 0xff00) >> 8,
-        (addr.sin_addr.s_addr & 0xff0000) >> 16,
-        (addr.sin_addr.s_addr & 0xff000000) >> 24);
-}
-
-/* Add clients to queue */
-void queue_add(client_t *cl){
+/* Reserves a slot for the client. Returns 0, or -1 if the server is full. */
+static int clients_add(client_t *cl)
+{
+	int rc = -1;
 	pthread_mutex_lock(&clients_mutex);
-
-	for(int i=0; i < MAX_CLIENTS; ++i){
-		if(!clients[i]){
+	for (int i = 0; i < MAX_CLIENTS; ++i) {
+		if (!clients[i]) {
 			clients[i] = cl;
+			rc = 0;
 			break;
 		}
 	}
-
 	pthread_mutex_unlock(&clients_mutex);
+	return rc;
 }
 
-/* Remove clients to queue */
-void queue_remove(int uid){
+static void clients_remove(int uid)
+{
 	pthread_mutex_lock(&clients_mutex);
-
-	for(int i=0; i < MAX_CLIENTS; ++i){
-		if(clients[i]){
-			if(clients[i]->uid == uid){
-				clients[i] = NULL;
-				break;
-			}
-		}
-	}
-
-	pthread_mutex_unlock(&clients_mutex);
-}
-
-/* Send message to all clients except sender */
-void send_message(char *s, int uid){
-	pthread_mutex_lock(&clients_mutex);
-
-	for(int i=0; i<MAX_CLIENTS; ++i){
-		if(clients[i]){
-			if(clients[i]->uid != uid){
-				if(write(clients[i]->sockfd, s, strlen(s)) < 0){
-					perror("ERROR: write to descriptor failed");
-					break;
-				}
-			}
-		}
-	}
-
-	pthread_mutex_unlock(&clients_mutex);
-}
-
-/* Handle all communication with the client */
-void *handle_client(void *arg){
-	char buff_out[BUFFER_SZ];
-	char name[32];
-	int leave_flag = 0;
-
-	cli_count++;
-	client_t *cli = (client_t *)arg;
-
-	// Name
-	if(recv(cli->sockfd, name, 32, 0) <= 0 || strlen(name) <  2 || strlen(name) >= 32-1){
-		printf("Didn't enter the name.\n");
-		leave_flag = 1;
-	} else{
-		strcpy(cli->name, name);
-		sprintf(buff_out, "%s has joined\n", cli->name);
-		printf("%s", buff_out);
-		send_message(buff_out, cli->uid);
-	}
-
-	bzero(buff_out, BUFFER_SZ);
-
-	while(1){
-		if (leave_flag) {
+	for (int i = 0; i < MAX_CLIENTS; ++i) {
+		if (clients[i] && clients[i]->uid == uid) {
+			clients[i] = NULL;
 			break;
 		}
+	}
+	pthread_mutex_unlock(&clients_mutex);
+}
 
-		int receive = recv(cli->sockfd, buff_out, BUFFER_SZ, 0);
-		if (receive > 0){
-			if(strlen(buff_out) > 0){
-				send_message(buff_out, cli->uid);
-
-				str_trim_lf(buff_out, strlen(buff_out));
-				printf("%s -> %s\n", buff_out, cli->name);
-			}
-		} else if (receive == 0 || strcmp(buff_out, "exit") == 0){
-			sprintf(buff_out, "%s has left\n", cli->name);
-			printf("%s", buff_out);
-			send_message(buff_out, cli->uid);
-			leave_flag = 1;
-		} else {
-			printf("ERROR: -1\n");
-			leave_flag = 1;
+/* Marks the client as joined unless another joined client uses the same name. */
+static int clients_join(client_t *cl, const char *name)
+{
+	int rc = 0;
+	pthread_mutex_lock(&clients_mutex);
+	for (int i = 0; i < MAX_CLIENTS; ++i) {
+		if (clients[i] && clients[i]->joined && strcmp(clients[i]->name, name) == 0) {
+			rc = -1;
+			break;
 		}
+	}
+	if (rc == 0) {
+		snprintf(cl->name, sizeof(cl->name), "%s", name);
+		cl->joined = 1;
+	}
+	pthread_mutex_unlock(&clients_mutex);
+	return rc;
+}
 
-		bzero(buff_out, BUFFER_SZ);
+/* Sends a message to every joined client except the sender. A failure to
+ * deliver to one client does not affect the others. */
+static void broadcast(const char *msg, int sender_uid)
+{
+	size_t len = strlen(msg);
+	pthread_mutex_lock(&clients_mutex);
+	for (int i = 0; i < MAX_CLIENTS; ++i) {
+		client_t *c = clients[i];
+		if (c && c->joined && c->uid != sender_uid) {
+			if (send_all(c->sockfd, msg, len) < 0) {
+				/* Unblock the client's reader; its thread cleans up. */
+				shutdown(c->sockfd, SHUT_RDWR);
+			}
+		}
+	}
+	pthread_mutex_unlock(&clients_mutex);
+}
+
+static int on_client_line(const char *line, void *ctx)
+{
+	client_t *cli = ctx;
+	char out[NAME_MAX_LEN + LINE_MAX_LEN + 4];
+
+	if (!cli->joined) {
+		if (!valid_name(line)) {
+			const char *msg = "ERROR: invalid name (2-31 printable characters)\n";
+			send_all(cli->sockfd, msg, strlen(msg));
+			return -1;
+		}
+		if (clients_join(cli, line) < 0) {
+			const char *msg = "ERROR: name already in use\n";
+			send_all(cli->sockfd, msg, strlen(msg));
+			return -1;
+		}
+		snprintf(out, sizeof(out), "%s has joined\n", cli->name);
+		printf("%s", out);
+		fflush(stdout);
+		broadcast(out, cli->uid);
+		return 0;
 	}
 
-  /* Delete client from queue and yield thread */
+	if (line[0] == '\0')
+		return 0; /* ignore empty messages */
+
+	snprintf(out, sizeof(out), "%s: %s\n", cli->name, line);
+	printf("%s", out);
+	fflush(stdout);
+	broadcast(out, cli->uid);
+	return 0;
+}
+
+static void *handle_client(void *arg)
+{
+	client_t *cli = arg;
+	line_buffer_t lb;
+	char buf[1024];
+
+	line_buffer_init(&lb);
+	for (;;) {
+		ssize_t n = recv(cli->sockfd, buf, sizeof(buf), 0);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		if (line_buffer_feed(&lb, buf, (size_t)n, on_client_line, cli) != 0)
+			break;
+	}
+
+	int was_joined = cli->joined;
+	clients_remove(cli->uid);
+	if (was_joined) {
+		char out[NAME_MAX_LEN + 16];
+		snprintf(out, sizeof(out), "%s has left\n", cli->name);
+		printf("%s", out);
+		fflush(stdout);
+		broadcast(out, cli->uid);
+	}
 	close(cli->sockfd);
-  queue_remove(cli->uid);
-  free(cli);
-  cli_count--;
-  pthread_detach(pthread_self());
-
+	free(cli);
 	return NULL;
 }
 
-int main(int argc, char **argv){
-	if(argc != 2){
-		printf("Usage: %s <port>\n", argv[0]);
+int main(int argc, char **argv)
+{
+	if (argc < 2 || argc > 3) {
+		fprintf(stderr, "Usage: %s <port> [bind-address]\n", argv[0]);
+		fprintf(stderr, "Default bind address is 127.0.0.1; use 0.0.0.0 for all interfaces.\n");
+		return EXIT_FAILURE;
+	}
+	int port = parse_port(argv[1]);
+	if (port < 0) {
+		fprintf(stderr, "ERROR: invalid port '%s' (expected 1-65535)\n", argv[1]);
+		return EXIT_FAILURE;
+	}
+	const char *ip = argc == 3 ? argv[2] : "127.0.0.1";
+
+	struct sockaddr_in serv_addr;
+	memset(&serv_addr, 0, sizeof(serv_addr));
+	serv_addr.sin_family = AF_INET;
+	serv_addr.sin_port = htons((uint16_t)port);
+	if (inet_pton(AF_INET, ip, &serv_addr.sin_addr) != 1) {
+		fprintf(stderr, "ERROR: invalid IPv4 address '%s'\n", ip);
 		return EXIT_FAILURE;
 	}
 
-	char *ip = "127.0.0.1";
-	int port = atoi(argv[1]);
-	int option = 1;
-	int listenfd = 0, connfd = 0;
-  struct sockaddr_in serv_addr;
-  struct sockaddr_in cli_addr;
-  pthread_t tid;
-
-  /* Socket settings */
-  listenfd = socket(AF_INET, SOCK_STREAM, 0);
-  serv_addr.sin_family = AF_INET;
-  serv_addr.sin_addr.s_addr = inet_addr(ip);
-  serv_addr.sin_port = htons(port);
-
-  /* Ignore pipe signals */
+	/* Writes to a disconnected client must not kill the server. */
 	signal(SIGPIPE, SIG_IGN);
 
-	if(setsockopt(listenfd, SOL_SOCKET,(SO_REUSEPORT | SO_REUSEADDR),(char*)&option,sizeof(option)) < 0){
-		perror("ERROR: setsockopt failed");
-    return EXIT_FAILURE;
+	int listenfd = socket(AF_INET, SOCK_STREAM, 0);
+	if (listenfd < 0) {
+		perror("ERROR: socket");
+		return EXIT_FAILURE;
 	}
-
-	/* Bind */
-  if(bind(listenfd, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
-    perror("ERROR: Socket binding failed");
-    return EXIT_FAILURE;
-  }
-
-  /* Listen */
-  if (listen(listenfd, 10) < 0) {
-    perror("ERROR: Socket listening failed");
-    return EXIT_FAILURE;
+	int option = 1;
+	if (setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option)) < 0) {
+		perror("ERROR: setsockopt failed");
+		return EXIT_FAILURE;
+	}
+	if (bind(listenfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
+		perror("ERROR: Socket binding failed");
+		return EXIT_FAILURE;
+	}
+	if (listen(listenfd, 16) < 0) {
+		perror("ERROR: Socket listening failed");
+		return EXIT_FAILURE;
 	}
 
 	printf("=== WELCOME TO THE CHATROOM ===\n");
+	printf("Listening on %s:%d\n", ip, port);
+	fflush(stdout);
 
-	while(1){
+	for (;;) {
+		struct sockaddr_in cli_addr;
 		socklen_t clilen = sizeof(cli_addr);
-		connfd = accept(listenfd, (struct sockaddr*)&cli_addr, &clilen);
-
-		/* Check if max clients is reached */
-		if((cli_count + 1) == MAX_CLIENTS){
-			printf("Max clients reached. Rejected: ");
-			print_client_addr(cli_addr);
-			printf(":%d\n", cli_addr.sin_port);
-			close(connfd);
+		int connfd = accept(listenfd, (struct sockaddr *)&cli_addr, &clilen);
+		if (connfd < 0) {
+			if (errno != EINTR)
+				perror("ERROR: accept");
 			continue;
 		}
 
-		/* Client settings */
-		client_t *cli = (client_t *)malloc(sizeof(client_t));
+		/* A client that stops reading must not block broadcasts forever. */
+		struct timeval tv = { .tv_sec = SEND_TIMEOUT_SEC, .tv_usec = 0 };
+		setsockopt(connfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+		client_t *cli = calloc(1, sizeof(*cli));
+		if (!cli) {
+			perror("ERROR: calloc");
+			close(connfd);
+			continue;
+		}
 		cli->address = cli_addr;
 		cli->sockfd = connfd;
-		cli->uid = uid++;
+		cli->uid = next_uid++;
 
-		/* Add client to the queue and fork thread */
-		queue_add(cli);
-		pthread_create(&tid, NULL, &handle_client, (void*)cli);
+		if (clients_add(cli) < 0) {
+			char addr[64];
+			format_addr(&cli_addr, addr, sizeof(addr));
+			printf("Max clients reached. Rejected: %s\n", addr);
+			fflush(stdout);
+			const char *msg = "ERROR: server full\n";
+			send_all(connfd, msg, strlen(msg));
+			close(connfd);
+			free(cli);
+			continue;
+		}
 
-		/* Reduce CPU usage */
-		sleep(1);
+		pthread_t tid;
+		int err = pthread_create(&tid, NULL, handle_client, cli);
+		if (err != 0) {
+			fprintf(stderr, "ERROR: pthread_create: %s\n", strerror(err));
+			clients_remove(cli->uid);
+			close(connfd);
+			free(cli);
+			continue;
+		}
+		pthread_detach(tid);
 	}
-
-	return EXIT_SUCCESS;
 }
