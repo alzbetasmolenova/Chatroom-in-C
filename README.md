@@ -67,16 +67,28 @@ The protocol is plain text over TCP, one message per line (`\n` or `\r\n`):
    the server replies with a line starting with `ERROR:` and closes the
    connection.
 
-Lines longer than 2047 bytes are truncated. Because the protocol is plain
-text, you can also connect with `nc 127.0.0.1 8080`.
+Lines longer than 2047 bytes are truncated. UTF-8 text is supported. Control
+characters and invalid UTF-8 are replaced with `?`, both by the server before
+broadcasting and by the client before printing, so that nobody can send
+terminal escape sequences that clear other users' screens or fake messages.
+Because the protocol is plain text, you can also connect with
+`nc 127.0.0.1 8080`.
+
+This protocol is not compatible with the upstream version: use the server and
+client from this repository together.
 
 ## Tests
 
 ```bash
-make test                 # unit tests (C) + end-to-end tests (Python)
-make clean
-make SANITIZE=1 test      # the same with AddressSanitizer + UBSan
+make test                    # unit tests (C) + end-to-end tests (Python)
+make clean && make SANITIZE=1 test       # with AddressSanitizer + UBSan
+make clean && make SANITIZE=thread test  # with ThreadSanitizer
+make clean && make WERROR=1 test         # treat compiler warnings as errors
+make CC=clang CFLAGS="-O0 -g" test       # other compiler / your own flags
 ```
+
+Run `make clean` when you switch between these variants, because object files
+are not rebuilt when only the flags change.
 
 `tests/test_chat.c` tests the line buffering, name and port validation.
 `tests/test_integration.py` starts the real server and checks:
@@ -86,18 +98,31 @@ make SANITIZE=1 test      # the same with AddressSanitizer + UBSan
 * messages split across packets;
 * over-long messages, which crashed the original server;
 * fast connections;
+* terminal escape sequences, which are neutralised;
 * the `client` binary itself, including a clean exit on `exit`, on EOF and
   when the server stops.
 
-The GitHub Actions workflow runs these tests with GCC and Clang, with
-sanitizers enabled.
+The GitHub Actions workflow runs these tests with GCC and Clang, each without
+sanitizers, with ASan+UBSan and with ThreadSanitizer, with `-Werror`. It also
+runs them on macOS.
 
 ## Security and deployment
 
-This is a teaching project. Traffic is **unencrypted and unauthenticated**,
-and messages are not stored. Run it on a trusted network (localhost or a LAN).
-Do not expose it to the internet. For that, put it behind TLS (for example
-`stunnel`) and add authentication first.
+This is a teaching project and is **not suitable for the public internet**:
+
+* Traffic is unencrypted. Anyone on the network path can read and modify
+  messages.
+* There is no authentication. Names are first come, first served, and anyone
+  who can reach the port can join.
+* There is no rate limiting. One thread runs per client (up to 100), and a
+  client that stops reading can delay broadcasts by up to 5 seconds (the send
+  timeout) before it is dropped.
+* Messages are not stored or logged anywhere except the server's standard
+  output.
+
+Run it on `localhost` or a trusted LAN. Real deployment would need at least
+TLS, authentication and rate limiting. No deployment configuration is
+provided on purpose.
 
 ## Changes in this fork
 
@@ -122,13 +147,16 @@ Bugs fixed (all reproduced against the original code):
   hand-written byte arithmetic and a port in network byte order.
 * A client could send `alice: …` and appear as someone else. The server now
   adds name prefixes.
+* Messages were forwarded byte for byte, including terminal escape sequences,
+  so one user could clear other users' screens or print fake messages.
+  Control characters are now neutralised.
 
 Other changes:
 
 * Line-based protocol with a shared `chat.c`/`chat.h` module; duplicate names
   are rejected; configurable bind address and host.
-* `Makefile` with `all`, `test`, `clean` and `SANITIZE=1` targets, and strict
-  warnings. The README previously said `make Makefile compile`.
+* `Makefile` with `all`, `test` and `clean` targets, `SANITIZE=1|thread` and
+  `WERROR=1` options, and strict warnings. The README previously said `make Makefile compile`.
 * Unit and integration tests, and CI on GitHub Actions.
 
 ## Licence

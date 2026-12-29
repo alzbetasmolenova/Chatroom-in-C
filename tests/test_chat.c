@@ -111,6 +111,22 @@ static void test_trim_newline(void)
 	CHECK(strcmp(d, "") == 0);
 }
 
+static void test_sanitize_line(void)
+{
+	char a[] = "hi \x1b[2J\x1b[31mred\x07 end";
+	char b[] = "tab\there \xc5\xbe\xc4\x8d \xe2\x82\xac \xf0\x9f\x98\x80";
+	char c[] = "c1:\xc2\x9b" "31m raw:\x9b bad:\xc3 trunc:\xe2\x82";
+	char d[] = "overlong:\xc0\xaf surrogate:\xed\xa0\x80 del:\x7f";
+	sanitize_line(a);
+	sanitize_line(b);
+	sanitize_line(c);
+	sanitize_line(d);
+	CHECK(strcmp(a, "hi ?[2J?[31mred? end") == 0);
+	CHECK(strcmp(b, "tab here \xc5\xbe\xc4\x8d \xe2\x82\xac \xf0\x9f\x98\x80") == 0);
+	CHECK(strcmp(c, "c1:?31m raw:? bad:? trunc:??") == 0);
+	CHECK(strcmp(d, "overlong:?? surrogate:??? del:?") == 0);
+}
+
 int main(void)
 {
 	test_lines_split_across_reads();
@@ -119,6 +135,7 @@ int main(void)
 	test_valid_name();
 	test_parse_port();
 	test_trim_newline();
+	test_sanitize_line();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;

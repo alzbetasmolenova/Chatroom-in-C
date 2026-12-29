@@ -34,24 +34,38 @@ static void prompt(void)
 	}
 }
 
-/* Prints everything the server sends. When the server closes the connection
- * the whole program exits, because the main thread may be blocked in fgets. */
+static int print_line(const char *raw, void *ctx)
+{
+	(void)ctx;
+	char line[LINE_MAX_LEN + 1];
+	snprintf(line, sizeof(line), "%s", raw);
+	sanitize_line(line); /* do not trust the server with our terminal either */
+	pthread_mutex_lock(&out_mutex);
+	if (interactive)
+		printf("\r");
+	printf("%s\n", line);
+	prompt();
+	fflush(stdout);
+	pthread_mutex_unlock(&out_mutex);
+	return 0;
+}
+
+/* Prints everything the server sends, line by line. When the server closes
+ * the connection the whole program exits, because the main thread may be
+ * blocked in fgets. */
 static void *recv_thread(void *arg)
 {
 	(void)arg;
 	char buf[1024];
+	line_buffer_t lb;
+	line_buffer_init(&lb);
 	for (;;) {
 		ssize_t n = recv(sockfd, buf, sizeof(buf), 0);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
 			break;
-		pthread_mutex_lock(&out_mutex);
-		if (interactive)
-			printf("\r");
-		fwrite(buf, 1, (size_t)n, stdout);
-		prompt();
-		pthread_mutex_unlock(&out_mutex);
+		line_buffer_feed(&lb, buf, (size_t)n, print_line, NULL);
 	}
 	pthread_mutex_lock(&out_mutex);
 	printf("\nDisconnected from server.\n");

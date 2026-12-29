@@ -85,7 +85,11 @@ static int clients_join(client_t *cl, const char *name)
 		}
 	}
 	if (rc == 0) {
-		snprintf(cl->name, sizeof(cl->name), "%s", name);
+		size_t n = strlen(name); /* valid_name() guarantees n <= NAME_MAX_LEN */
+		if (n >= sizeof(cl->name))
+			n = sizeof(cl->name) - 1;
+		memcpy(cl->name, name, n);
+		cl->name[n] = '\0';
 		cl->joined = 1;
 	}
 	pthread_mutex_unlock(&clients_mutex);
@@ -110,10 +114,14 @@ static void broadcast(const char *msg, int sender_uid)
 	pthread_mutex_unlock(&clients_mutex);
 }
 
-static int on_client_line(const char *line, void *ctx)
+static int on_client_line(const char *raw, void *ctx)
 {
 	client_t *cli = ctx;
 	char out[NAME_MAX_LEN + LINE_MAX_LEN + 4];
+	char line[LINE_MAX_LEN + 1];
+
+	snprintf(line, sizeof(line), "%s", raw);
+	sanitize_line(line);
 
 	if (!cli->joined) {
 		if (!valid_name(line)) {

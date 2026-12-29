@@ -86,6 +86,59 @@ int send_all(int fd, const char *buf, size_t len)
 	return 0;
 }
 
+/* Length of the valid UTF-8 sequence starting at s (1-4), or 0 if invalid. */
+static size_t utf8_sequence(const unsigned char *s, unsigned *codepoint)
+{
+	unsigned c = s[0];
+	size_t len;
+	unsigned cp, min;
+	if (c < 0x80) {
+		*codepoint = c;
+		return 1;
+	} else if ((c & 0xE0) == 0xC0) {
+		len = 2, cp = c & 0x1F, min = 0x80;
+	} else if ((c & 0xF0) == 0xE0) {
+		len = 3, cp = c & 0x0F, min = 0x800;
+	} else if ((c & 0xF8) == 0xF0) {
+		len = 4, cp = c & 0x07, min = 0x10000;
+	} else {
+		return 0;
+	}
+	for (size_t i = 1; i < len; i++) {
+		if ((s[i] & 0xC0) != 0x80)
+			return 0; /* also stops at the terminating NUL */
+		cp = (cp << 6) | (s[i] & 0x3F);
+	}
+	if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+		return 0; /* overlong encoding, out of range or surrogate */
+	*codepoint = cp;
+	return len;
+}
+
+void sanitize_line(char *s)
+{
+	unsigned char *in = (unsigned char *)s;
+	unsigned char *out = in;
+	while (*in) {
+		unsigned cp;
+		size_t len = utf8_sequence(in, &cp);
+		if (len == 0) {
+			*out++ = '?';
+			in++;
+		} else if (cp == '\t') {
+			*out++ = ' ';
+			in++;
+		} else if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)) {
+			*out++ = '?';
+			in += len;
+		} else {
+			while (len--)
+				*out++ = *in++;
+		}
+	}
+	*out = '\0';
+}
+
 void trim_newline(char *s)
 {
 	size_t len = strlen(s);

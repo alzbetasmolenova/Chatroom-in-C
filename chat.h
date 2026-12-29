@@ -43,6 +43,15 @@ int parse_port(const char *s);
  * SIGPIPE. Returns 0 on success, -1 on error. */
 int send_all(int fd, const char *buf, size_t len);
 
+/*
+ * Makes a received line safe to print on a terminal, in place: control
+ * characters (C0, DEL and the C1 range U+0080..U+009F) and bytes that are not
+ * valid UTF-8 are replaced with '?', tabs with a space. Valid UTF-8 text, such
+ * as accented letters, is kept. This prevents one user from sending terminal
+ * escape sequences (clearing screens, faking messages) to everyone else.
+ */
+void sanitize_line(char *s);
+
 /* Removes a trailing "\n" or "\r\n" in place. */
 void trim_newline(char *s);
 

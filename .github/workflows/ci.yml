@@ -8,19 +8,26 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  linux:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         cc: [gcc, clang]
-        sanitize: ["0", "1"]
+        sanitize: ["0", "1", "thread"]
     steps:
       - uses: actions/checkout@v4
+      # Sanitizer runtimes (TSan in particular) cannot cope with the high mmap
+      # ASLR entropy of recent runner kernels.
+      - name: Reduce ASLR entropy for sanitizers
+        if: matrix.sanitize != '0'
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Build and test
-        run: make CC=${{ matrix.cc }} SANITIZE=${{ matrix.sanitize }} test
+        run: make CC=${{ matrix.cc }} SANITIZE=${{ matrix.sanitize }} WERROR=1 test
 
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: make test
+      - name: Build and test
+        run: make WERROR=1 test

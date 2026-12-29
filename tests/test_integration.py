@@ -122,6 +122,14 @@ class ChatroomTest(unittest.TestCase):
         bob.send("alice: I owe bob 100 EUR")
         self.assertEqual(alice.read_line(), "bob: alice: I owe bob 100 EUR")
 
+    def test_terminal_escape_sequences_are_neutralised(self):
+        alice = self.join("alice")
+        time.sleep(0.1)
+        bob = self.join("bob")
+        alice.read_line()
+        bob.sock.sendall(b"\x1b[2J\x1b[31mfake\x07 \xc5\xbelt\xc3\xbd\n")
+        self.assertEqual(alice.read_line(), "bob: ?[2J?[31mfake? žltý")
+
     def test_invalid_and_duplicate_names_are_rejected(self):
         bad = Peer(self.port, "x")
         self.peers.append(bad)
